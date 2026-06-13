@@ -5,21 +5,20 @@
 
 import { build, files, version } from '$service-worker';
 
-const self = globalThis as ServiceWorkerGlobalScope;
+const self = globalThis as unknown as ServiceWorkerGlobalScope;
 const APP_CACHE = `app-${version}`;
-const WASM_CACHE = 'typst-wasm-v1';
-const APP_ASSETS = [...build, ...files];
-const TYPST_ASSETS = new Set([
-  'https://cdn.jsdelivr.net/npm/@myriaddreamin/typst.ts@0.5.0/dist/esm/contrib/all-in-one-lite.bundle.js',
-  'https://cdn.jsdelivr.net/npm/@myriaddreamin/typst-ts-web-compiler@0.5.0/pkg/typst_ts_web_compiler_bg.wasm',
-  'https://cdn.jsdelivr.net/npm/@myriaddreamin/typst-ts-renderer@0.5.0/pkg/typst_ts_renderer_bg.wasm'
-]);
+const WASM_CACHE = 'typst-wasm-v2';
+
+// Precache the app shell — but NOT the Typst .wasm binaries. The compiler is an
+// explicit, user-confirmed download, so it must not be fetched silently on the
+// first visit. It is cached at runtime (below) only once the user installs it.
+const PRECACHE = [...build, ...files].filter((asset) => !asset.endsWith('.wasm'));
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
     (async () => {
       const cache = await caches.open(APP_CACHE);
-      await cache.addAll(APP_ASSETS);
+      await cache.addAll(PRECACHE);
       await self.skipWaiting();
     })()
   );
@@ -28,11 +27,9 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     (async () => {
-      const cacheNames = await caches.keys();
+      const names = await caches.keys();
       await Promise.all(
-        cacheNames
-          .filter((cacheName) => cacheName !== APP_CACHE && cacheName !== WASM_CACHE)
-          .map((cacheName) => caches.delete(cacheName))
+        names.filter((name) => name !== APP_CACHE && name !== WASM_CACHE).map((name) => caches.delete(name))
       );
       await self.clients.claim();
     })()
@@ -41,30 +38,29 @@ self.addEventListener('activate', (event) => {
 
 self.addEventListener('fetch', (event) => {
   const { request } = event;
-  if (request.method !== 'GET') {
-    return;
-  }
+  if (request.method !== 'GET') return;
 
-  if (TYPST_ASSETS.has(request.url)) {
+  const url = new URL(request.url);
+
+  // Typst wasm: cache-first. Downloaded once when the user installs the
+  // compiler, then served from cache forever (offline-capable).
+  if (url.origin === self.location.origin && url.pathname.endsWith('.wasm')) {
     event.respondWith(
       (async () => {
         const cache = await caches.open(WASM_CACHE);
         const cached = await cache.match(request);
-        if (cached) {
-          return cached;
-        }
+        if (cached) return cached;
 
         const response = await fetch(request);
-        if (response.ok) {
-          await cache.put(request, response.clone());
-        }
+        if (response.ok) await cache.put(request, response.clone());
         return response;
       })()
     );
     return;
   }
 
-  if (APP_ASSETS.includes(new URL(request.url).pathname)) {
+  // App shell: cache-first, fall back to network.
+  if (url.origin === self.location.origin && PRECACHE.includes(url.pathname)) {
     event.respondWith(
       (async () => {
         const cache = await caches.open(APP_CACHE);
